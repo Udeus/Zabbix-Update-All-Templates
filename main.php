@@ -8,7 +8,6 @@
  *
  * Requires these php packages/extensions:
  * - php8.2-curl
- * - php8.2-yaml
  * - php8.2-zip
  *
  * Uses the same methods as the pythong script to set the zabbix api url & key
@@ -61,43 +60,58 @@ $scriptInfo = [
 ];
 
 // --- ARGUMENT PARSING ---
-$options = getopt("u:t:", ["url:", "token:", "update", "no-verify"]);
+$options = getopt("u:t:", ["url:", "token:", "update", "no-verify", "no-backup"]);
 
 $verifySsl = !isset($options['no-verify']);
 $updateAll = isset($options['update']);
+$noBackup = isset($options['no-backup']);
 $zabbixVersion = null;
 $terminalWidth = exec('tput cols') ?: 80;
 
 
 // --- UTILITY FUNCTIONS (from utils.py) ---
 /**
- * Retrieves a configuration value from an environment variable, an argument, or user input.
+ * Retrieves a configuration value from an argument, an environment variable, or user input.
  *
  * @param string      $envVar       The name of the environment variable.
  * @param string|null $argValue     An optional value passed as an argument.
  * @param string|null $inputPrompt  An optional prompt for user input.
+ * @param bool        $secret       Hide user input (Linux only).
  *
  * @return string The configuration value.
  *
  * @throws ValueError If the configuration value is not found.
  */
-function getConfigValue(string $envVar, ?string $argValue = null, ?string $inputPrompt = null): string
+function getConfigValue(string $envVar, ?string $argValue = null, ?string $inputPrompt = null, bool $secret = false): string
 {
+	if ($argValue) {
+		return trim($argValue);
+	}
+
 	$value = getenv($envVar);
 
 	if ($value) {
 		return trim($value);
 	}
 
-	if ($argValue) {
-		return trim($argValue);
-	}
-
 	if ($inputPrompt) {
+		$hideInput = $secret && DIRECTORY_SEPARATOR === '/' && stream_isatty(STDIN);
+
 		echo $inputPrompt;
+
+		if ($hideInput) {
+			shell_exec('stty -echo');
+		}
+
 		$handle = fopen("php://stdin", 'rb');
 		$input = trim(fgets($handle));
 		fclose($handle);
+
+		if ($hideInput) {
+			shell_exec('stty echo');
+			echo "\n";
+		}
+
 		return $input;
 	}
 
@@ -147,6 +161,12 @@ function getNextBackupId(): int
  */
 function zabbixUrl(string $url): string
 {
+	$url = explode('?', $url)[0];
+
+	if (str_ends_with($url, '.php') && !str_ends_with($url, '/api_jsonrpc.php')) {
+		$url = substr($url, 0, strrpos($url, '/'));
+	}
+
 	if (!str_ends_with($url, '/api_jsonrpc.php')) {
 		if (!str_ends_with($url, '/')) {
 			$url .= '/';
@@ -163,11 +183,11 @@ function zabbixUrl(string $url): string
 
 
 /**
- * Reads a YAML file, converts it to JSON, and then double-encodes it.
+ * Reads a YAML file.
  *
  * @param string $filename The path to the YAML file.
  *
- * @return string A JSON string.
+ * @return string Content of the file.
  */
 function getFile(string $filename): string
 {
@@ -175,15 +195,12 @@ function getFile(string $filename): string
 		throw new RuntimeException("File not found: {$filename}");
 	}
 
-	$yamlContent = file_get_contents($filename);
-	$data = yaml_parse($yamlContent);
-	$jsonData = json_encode($data, JSON_THROW_ON_ERROR);
-	return json_encode($jsonData, JSON_THROW_ON_ERROR);
+	return file_get_contents($filename);
 }
 
 // --- CORE LOGIC ---
 $api_url = zabbixUrl(getConfigValue('ZABBIX_URL', $options['url'] ?? null, "Zabbix URL address: "));
-$api_token = getConfigValue('ZABBIX_API_TOKEN', $options['token'] ?? null, "Zabbix API token: ");
+$api_token = getConfigValue('ZABBIX_API_TOKEN', $options['token'] ?? null, "Zabbix API token: ", true);
 
 // Basic logging function
 function logAction($message, $level = 'INFO'): void
@@ -194,15 +211,20 @@ function logAction($message, $level = 'INFO'): void
 	fclose($logFile);
 }
 
-function connectApi($data, $header = null)
+function connectApi(string $method, array $params = [], ?array $header = null)
 {
 	global $api_url, $api_token, $verifySsl, $zabbixVersion;
 
-	if ($zabbixVersion == '6.0') {
+	$data = [
+		'jsonrpc' => '2.0',
+		'method' => $method,
+		'params' => $params ?: new stdClass(),
+		'id' => 1
+	];
+
+	if (in_array($zabbixVersion, ['6.0', '6.2'], true)) {
 		$header = ['Content-Type: application/json-rpc'];
-		$data = json_decode($data, true, 512, JSON_THROW_ON_ERROR);
 		$data['auth'] = $api_token;
-		$data = json_encode($data, JSON_THROW_ON_ERROR);
 	} elseif (!$header) {
 		$header = ['Authorization: Bearer ' . $api_token, 'Content-Type: application/json-rpc'];
 	}
@@ -210,7 +232,7 @@ function connectApi($data, $header = null)
 	$ch = curl_init();
 	curl_setopt($ch, CURLOPT_URL, $api_url);
 	curl_setopt($ch, CURLOPT_POST, true);
-	curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
+	curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data, JSON_THROW_ON_ERROR));
 	curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
 	curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 
@@ -222,9 +244,10 @@ function connectApi($data, $header = null)
 	$response = curl_exec($ch);
 
 	if (curl_errno($ch)) {
-		logAction("cURL error: " . curl_error($ch), 'ERROR');
-		echo "Error API: " . curl_error($ch) . "\n";
-		exit(1);
+		$error = curl_error($ch);
+		curl_close($ch);
+		logAction("cURL error: " . $error, 'ERROR');
+		throw new RuntimeException("Error API: " . $error);
 	}
 
 	curl_close($ch);
@@ -234,23 +257,32 @@ function connectApi($data, $header = null)
 	if (isset($responseData['error'])) {
 		$error = $responseData['error'];
 		logAction("API error: " . json_encode($error, JSON_THROW_ON_ERROR), 'ERROR');
-		echo "API error: " . $error['message'] . "\n";
-		exit(1);
+		throw new RuntimeException("API error: " . $error['message'] . " " . ($error['data'] ?? ''));
+	}
+
+	if (!array_key_exists('result', $responseData)) {
+		logAction("Unexpected API response: " . $response, 'ERROR');
+		throw new RuntimeException("Missing result in API response");
 	}
 
 	return $responseData['result'];
 }
 
 try {
-	$data = '{"jsonrpc":"2.0","method":"apiinfo.version","params":{},"id":1}';
 	$header = ['Content-Type: application/json-rpc'];
 
-	$zabbixVersion = connectApi($data, $header);
-	preg_match("/^(\d\.\d)/", $zabbixVersion, $matches);
+	$apiVersion = connectApi('apiinfo.version', [], $header);
+	preg_match("/^(\d+\.\d+)/", $apiVersion, $matches);
 	$zabbixVersion = $matches[1] ?? null;
 
 	if (!$zabbixVersion) {
-		throw new RuntimeException("Could not determine Zabbix version.");
+		throw new RuntimeException("Unknown Zabbix version: {$apiVersion}");
+	}
+
+	if (version_compare($zabbixVersion, '6.0', '<')) {
+		logAction("Zabbix {$apiVersion} is not supported", 'ERROR');
+		echo "Zabbix {$apiVersion} is not supported, script works with Zabbix 6.0 or newer\n";
+		exit(1);
 	}
 } catch (Exception $e) {
 	logAction("Initialization error: " . $e->getMessage(), 'ERROR');
@@ -260,9 +292,8 @@ try {
 
 // Check API Token
 try {
-	$data = '{"jsonrpc": "2.0","method": "token.get","params": {"output": "extend"},"id": 1}';
 	$header = ['Authorization: Bearer ' . $api_token, 'Content-Type: application/json-rpc'];
-	connectApi($data, $header);
+	connectApi('token.get', ['output' => 'extend'], $header);
 } catch (Exception $e) {
 	logAction("Error API: Correct your token", 'ERROR');
 	echo "Error API: Correct your token\n";
@@ -273,8 +304,7 @@ try {
 
 function getTemplates(): void
 {
-	$api_date = '{"jsonrpc": "2.0","method": "template.get","params": {"output": ["name", "groupid"]},"id": 1}';
-	$response = connectApi($api_date);
+	$response = connectApi('template.get', ['output' => ['name', 'groupid']]);
 	// Simple table-like printout for demonstration
 	echo "templateid\tname\t\tgroupid\n";
 	echo "------------------------------------------------------\n";
@@ -288,11 +318,16 @@ function createOneBackup(): void
 	echo "Template ID: ";
 	$template_id = trim(fgets(STDIN));
 
-	$api_date = '{"jsonrpc": "2.0","method": "template.get","params": {"output": ["name"],"templateids": "' . $template_id . '"},"id": 1}';
-	$template_name = connectApi($api_date)[0]['name'];
+	$response = connectApi('template.get', ['output' => ['name'], 'templateids' => $template_id]);
 
-	$api_date = '{"jsonrpc": "2.0","method": "configuration.export","params": {"options": {"templates": ["' . $template_id . '"]},"format": "yaml"},"id": 1}';
-	$response = connectApi($api_date);
+	if (empty($response)) {
+		echo "Template with ID {$template_id} not found. Use 'template list' to see available templates.\n";
+		return;
+	}
+
+	$template_name = $response[0]['name'];
+
+	$response = connectApi('configuration.export', ['options' => ['templates' => [$template_id]], 'format' => 'yaml']);
 
 	$backup_id = getNextBackupId();
 	$date_create = date("d.m.Y");
@@ -313,8 +348,7 @@ function createOneBackup(): void
 
 function createBackups(): void
 {
-	$api_date = '{"jsonrpc": "2.0","method": "template.get","params": {"output": ["name", "groupid"]},"id": 1}';
-	$resp_template_list = connectApi($api_date);
+	$resp_template_list = connectApi('template.get', ['output' => ['name', 'groupid']]);
 
 	$template_number = 1;
 	$list_length = count($resp_template_list);
@@ -334,8 +368,7 @@ function createBackups(): void
 		$template_id = $item['templateid'];
 		$template_name = $item['name'];
 
-		$api_date = '{"jsonrpc": "2.0","method": "configuration.export","params": {"options": {"templates": ["' . $template_id . '"]},"format": "yaml"},"id": 1}';
-		$response = connectApi($api_date);
+		$response = connectApi('configuration.export', ['options' => ['templates' => [$template_id]], 'format' => 'yaml']);
 
 		echo "{$template_number}/{$list_length}\n";
 		$template_number++;
@@ -398,16 +431,17 @@ function listBackups(): void
 function deleteBackup(): void
 {
 	listBackups();
+
+	$backups_dir = 'backups';
+
+	if (!is_dir($backups_dir)) {
+		return;
+	}
+
 	echo "Enter backup ID to delete: ";
 	$backup_id = trim(fgets(STDIN));
 
 	$backup_to_delete = null;
-	$backups_dir = 'backups';
-
-	if (!is_dir($backups_dir)) {
-		echo "No backups found\n";
-		return;
-	}
 
 	foreach (scandir($backups_dir) as $dir) {
 		if (str_starts_with($dir, "{$backup_id}-")) {
@@ -451,16 +485,17 @@ function deleteBackup(): void
 function restoreBackup(): void
 {
 	listBackups();
+
+	$backups_dir = 'backups';
+
+	if (!is_dir($backups_dir)) {
+		return;
+	}
+
 	echo "Enter backup ID to restore: ";
 	$backup_id = trim(fgets(STDIN));
 
 	$backup_to_restore = null;
-	$backups_dir = 'backups';
-
-	if (!is_dir($backups_dir)) {
-		echo "No backups found\n";
-		return;
-	}
 
 	foreach (scandir($backups_dir) as $dir) {
 		if (str_starts_with($dir, "{$backup_id}-")) {
@@ -504,10 +539,30 @@ function restoreBackup(): void
 
 function updateTemplate($filename): void
 {
+	global $zabbixVersion;
+
 	echo "Update: {$filename}\n";
 	$data_file = getFile($filename);
-	$api_date = '{"jsonrpc": "2.0","method": "configuration.import","params": {"format": "json","rules": {"templates": {"createMissing": true,"updateExisting": true},"items": {"createMissing": true,"updateExisting": true,"deleteMissing": true},"triggers": {"createMissing": true,"updateExisting": true,"deleteMissing": true},"valueMaps": {"createMissing": true,"updateExisting": false}},"source": ' . $data_file . '},"id": 1}';
-	connectApi($api_date);
+
+	$rules = [
+		'templates' => ['createMissing' => true, 'updateExisting' => true],
+		'templateDashboards' => ['createMissing' => true, 'updateExisting' => true, 'deleteMissing' => true],
+		'templateLinkage' => ['createMissing' => true],
+		'items' => ['createMissing' => true, 'updateExisting' => true, 'deleteMissing' => true],
+		'discoveryRules' => ['createMissing' => true, 'updateExisting' => true, 'deleteMissing' => true],
+		'triggers' => ['createMissing' => true, 'updateExisting' => true, 'deleteMissing' => true],
+		'graphs' => ['createMissing' => true, 'updateExisting' => true, 'deleteMissing' => true],
+		'httptests' => ['createMissing' => true, 'updateExisting' => true, 'deleteMissing' => true],
+		'valueMaps' => ['createMissing' => true, 'updateExisting' => true]
+	];
+
+	if ($zabbixVersion === '6.0') {
+		$rules['groups'] = ['createMissing' => true];
+	} else {
+		$rules['template_groups'] = ['createMissing' => true, 'updateExisting' => true];
+	}
+
+	connectApi('configuration.import', ['format' => 'yaml', 'rules' => $rules, 'source' => $data_file]);
 }
 
 function downloadTemplates(): void
@@ -516,7 +571,7 @@ function downloadTemplates(): void
 
 	echo "Downloading all templates for Zabbix...\n";
 
-	$repoUrl = "https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{$zabbixVersion}&format=zip";
+	$repoUrl = "https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{$zabbixVersion}&format=zip&path=templates";
 	$nameZipFile = "zabbix.zip";
 
 	if (is_dir('templates')) {
@@ -524,7 +579,18 @@ function downloadTemplates(): void
 	}
 
 	try {
-		copy($repoUrl, $nameZipFile);
+		for ($attempt = 1; $attempt <= 3; $attempt++) {
+			if (@copy($repoUrl, $nameZipFile)) {
+				break;
+			}
+
+			if ($attempt === 3) {
+				throw new RuntimeException(error_get_last()['message'] ?? 'Failed to download templates.');
+			}
+
+			echo "Download failed, next try in 30 seconds\n";
+			sleep(30);
+		}
 
 		$zip = new ZipArchive;
 		if ($zip->open($nameZipFile) === TRUE) {
@@ -534,6 +600,7 @@ function downloadTemplates(): void
 			rename("tmp/templates", "templates");
 			exec("rm -rf tmp");
 			unlink($nameZipFile);
+			echo "Templates downloaded successfully\n";
 		} else {
 			throw new RuntimeException('Failed to open zip file.');
 		}
@@ -543,27 +610,65 @@ function downloadTemplates(): void
 	}
 }
 
+function checkTemplates(): bool
+{
+	if (!is_dir('templates')) {
+		downloadTemplates();
+	}
+
+	if (!is_dir('templates')) {
+		logAction("Templates are not downloaded", 'ERROR');
+		echo "Templates are not downloaded, try again later\n";
+		return false;
+	}
+
+	return true;
+}
+
 function updateAllTemplate(): void
 {
+	global $noBackup;
+
+	if (!checkTemplates()) {
+		return;
+	}
+
+	if (!$noBackup) {
+		echo "Creating backup of all templates before update\n";
+		createBackups();
+	}
+
 	$dir = new RecursiveDirectoryIterator('templates');
 	$it = new RecursiveIteratorIterator($dir);
+	$errors = 0;
 
 	foreach ($it as $file) {
 		if ($file->isDir() || !str_ends_with($file->getFilename(), '.yaml')) {
 			continue;
 		}
-		updateTemplate($file->getPathname());
+
+		try {
+			updateTemplate($file->getPathname());
+		} catch (Exception $e) {
+			$errors++;
+			logAction("Error updating {$file->getPathname()}: " . $e->getMessage(), 'ERROR');
+			echo "Error updating {$file->getPathname()}: " . $e->getMessage() . "\n";
+		}
 	}
 
-	logAction("Updated all templates");
-	echo "All templates updated\n";
+	logAction("Updated all templates, errors: {$errors}");
+	echo "All templates updated, errors: {$errors}\n";
 }
 
 function updateOneTemplate(): void
 {
+	if (!checkTemplates()) {
+		return;
+	}
+
 	echo "Template Name: ";
 	$template_name = trim(fgets(STDIN));
-	$full_template_name = 'name: \'' . $template_name . '\'';
+	$found = false;
 
 	$dir = new RecursiveDirectoryIterator('templates');
 	$it = new RecursiveIteratorIterator($dir);
@@ -577,8 +682,16 @@ function updateOneTemplate(): void
 
 		try {
 			$content = file_get_contents($filePath);
-			if (str_contains($content, $full_template_name) !== false) {
-				updateTemplate($filePath);
+			preg_match_all("/^      template: (.+?)\r?\n      name: (.+?)\r?$/m", $content, $matches, PREG_SET_ORDER);
+
+			foreach ($matches as $match) {
+				if (in_array($template_name, [trim($match[1], "'"), trim($match[2], "'")], true)) {
+					$found = true;
+					updateTemplate($filePath);
+					logAction("Updated template {$template_name}");
+					echo "Updated template {$template_name}\n";
+					break;
+				}
 			}
 		} catch (Exception $e) {
 			logAction("Error file {$filePath}: " . $e->getMessage(), 'ERROR');
@@ -586,8 +699,9 @@ function updateOneTemplate(): void
 		}
 	}
 
-	logAction("Updated template {$template_name}");
-	echo "Updated template {$template_name}\n";
+	if (!$found) {
+		echo "Template {$template_name} not found in downloaded templates\n";
+	}
 }
 
 function helpCommand(): void
@@ -638,11 +752,23 @@ function executeCommand(): void
 {
 	global $commands;
 	echo "Command: ";
-	$command = trim(fgets(STDIN));
+	$command = fgets(STDIN);
+
+	if ($command === false) {
+		echo "\n";
+		exitScript();
+	}
+
+	$command = trim($command);
 	$action = $commands[strtolower($command)] ?? null;
 
 	if ($action) {
-		call_user_func($action);
+		try {
+			call_user_func($action);
+		} catch (Exception $e) {
+			logAction("Error command '{$command}': " . $e->getMessage(), 'ERROR');
+			echo "Error: " . $e->getMessage() . "\n";
+		}
 	} else {
 		echo "Command not found. Type 'help' to see available commands.\n";
 	}
@@ -650,12 +776,22 @@ function executeCommand(): void
 
 // --- MAIN EXECUTION ---
 if (!empty($api_url) && !empty($api_token)) {
-	downloadTemplates();
 	helpCommand();
 
 	if ($updateAll) {
+		if (!checkTemplates()) {
+			exit(1);
+		}
 		updateAllTemplate();
 		exit();
+	}
+
+	if (function_exists('pcntl_async_signals')) {
+		pcntl_async_signals(true);
+		pcntl_signal(SIGINT, static function () {
+			echo "\n";
+			exitScript();
+		});
 	}
 
 	while (true) {
