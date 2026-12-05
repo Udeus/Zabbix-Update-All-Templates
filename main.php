@@ -250,9 +250,15 @@ function connectApi(string $method, array $params = [], ?array $header = null)
 		throw new RuntimeException("Error API: " . $error);
 	}
 
+	$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 	curl_close($ch);
 
-	$responseData = json_decode($response, true, 512, JSON_THROW_ON_ERROR);
+	$responseData = json_decode($response, true);
+
+	if (!is_array($responseData)) {
+		logAction("Non-JSON response from API (status=" . $httpCode . "): " . substr($response, 0, 200), 'ERROR');
+		throw new RuntimeException("Zabbix API not found at " . $api_url . " (HTTP " . $httpCode . "), check Zabbix url, e.g. http://192.168.1.10/zabbix");
+	}
 
 	if (isset($responseData['error'])) {
 		$error = $responseData['error'];

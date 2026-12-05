@@ -77,6 +77,8 @@ Arguments have priority over `.env` file and environment variables, so you can k
 
 Url can be with or without `/api_jsonrpc.php` at the end. You can also paste url from browser, for example `http://192.168.1.10/zabbix/zabbix.php?action=dashboard.view`. If you don't add `http://` or `https://`, script uses `https://`.
 
+If script shows `Zabbix API not found`, check that url is the same as in browser. Zabbix installed from packages is usually available at `http://<server_ip>/zabbix`, not `http://<server_ip>`.
+
 
 ## Usage
 

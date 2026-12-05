@@ -85,7 +85,7 @@ def connect_api(method, params=None, api_header=False):
             f"Non-JSON response from API "
             f"(status={response.status_code}): {response.text[:200]}"
         )
-        raise
+        raise RuntimeError(f"Zabbix API not found at {api_url} (HTTP {response.status_code}), check Zabbix url, e.g. http://192.168.1.10/zabbix")
 
     if 'error' in data:
         logging.error(f"API error: {data['error']}")
