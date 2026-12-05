@@ -1,12 +1,11 @@
 import argparse
-import json
 import logging
 import re
 import os
 import shutil
 import requests
 from zipfile import ZipFile
-from time import strftime
+from time import strftime, sleep
 from tabulate import tabulate
 from utils import zabbix_url, get_file, get_config_value, get_next_backup_id
 
@@ -31,6 +30,7 @@ parser.add_argument("--url", type=str, help="Zabbix url address")
 parser.add_argument("--token", type=str, help="API token")
 parser.add_argument("--update", action="store_true", help="Update all templates")
 parser.add_argument("--no-verify", action="store_true", help="Turn off verify SSL")
+parser.add_argument("--no-backup", action="store_true", help="Skip backup before update all templates")
 args = parser.parse_args()
 
 logging.basicConfig(filename='actions.log', format="[%(asctime)s]%(message)s", datefmt="%Y-%m-%d %H:%M", level=logging.INFO, encoding='utf-8')
@@ -62,20 +62,21 @@ api_url = zabbix_url(
 api_token = get_config_value(
     env_var='ZABBIX_API_TOKEN',
     arg_value=args.token,
-    input_prompt="Zabbix API token: "
+    input_prompt="Zabbix API token: ",
+    secret=True
 )
 
 
-def connect_api(api_date, api_header=False):
-    if zabbix_version == '6.0':
+def connect_api(method, params=None, api_header=False):
+    api_date = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
+
+    if zabbix_version in ('6.0', '6.2'):
         api_header = {'Content-Type': 'application/json-rpc'}
-        api_date = json.loads(api_date)
         api_date['auth'] = api_token
-        api_date = json.dumps(api_date)
-    elif not api_header and zabbix_version != '6.0':
+    elif not api_header:
         api_header = {'Authorization': 'Bearer ' + api_token, 'Content-Type': 'application/json-rpc'}
 
-    response = requests.post(api_url, data=api_date, headers=api_header, verify=verify_ssl, timeout=REQUEST_TIMEOUT)
+    response = requests.post(api_url, json=api_date, headers=api_header, verify=verify_ssl, timeout=REQUEST_TIMEOUT)
 
     try:
         data = response.json()
@@ -98,11 +99,20 @@ def connect_api(api_date, api_header=False):
 
 
 try:
-    data = '{"jsonrpc":"2.0","method":"apiinfo.version","params":{},"id":1}'
     header = {'Content-Type': 'application/json-rpc'}
 
-    zabbix_version = connect_api(data, header)
-    zabbix_version = re.search("^([0-9].[0-9])", zabbix_version).group(0)
+    api_version = connect_api("apiinfo.version", api_header=header)
+    version_match = re.search(r"^(\d+)\.(\d+)", api_version)
+
+    if not version_match:
+        raise RuntimeError(f"Unknown Zabbix version: {api_version}")
+
+    zabbix_version = f"{version_match.group(1)}.{version_match.group(2)}"
+
+    if (int(version_match.group(1)), int(version_match.group(2))) < (6, 0):
+        logging.error(f"Zabbix {api_version} is not supported")
+        print(f"Zabbix {api_version} is not supported, script works with Zabbix 6.0 or newer")
+        quit()
 
 except requests.exceptions.SSLError as e:
     logging.error(f"Unexpected error: {e}")
@@ -122,10 +132,9 @@ except Exception as e:
 
 # Check API Token
 try:
-    data = '{"jsonrpc": "2.0","method": "token.get","params": {"output": "extend"},"id": 1}'
     header = {'Authorization': 'Bearer ' + api_token, 'Content-Type': 'application/json-rpc'}
 
-    connect_api(data, header)
+    connect_api("token.get", {"output": "extend"}, header)
 
 except Exception:
     logging.error("Error API: Correct your token")
@@ -134,19 +143,22 @@ except Exception:
 
 
 def get_templates():
-    api_date = '{"jsonrpc": "2.0","method": "template.get","params": {"output": ["name", "groupid"]},"id": 1}'
-    response = connect_api(api_date)
+    response = connect_api("template.get", {"output": ["name", "groupid"]})
     print(tabulate(response, headers="keys", tablefmt="psql"))
 
 
 def create_one_backup():
-    template_id = input("Template ID: ")
+    template_id = input("Template ID: ").strip()
 
-    api_date = f'{{"jsonrpc": "2.0","method": "template.get","params": {{"output": ["name"],"templateids": "{template_id}"}},"id": 1}}'
-    template_name = connect_api(api_date)[0]['name']
+    response = connect_api("template.get", {"output": ["name"], "templateids": template_id})
 
-    api_date = f'{{"jsonrpc": "2.0","method": "configuration.export","params": {{"options": {{"templates": ["{template_id}"]}},"format": "yaml"}},"id": 1}}'
-    response = connect_api(api_date)
+    if not response:
+        print(f"Template with ID {template_id} not found. Use 'template list' to see available templates.")
+        return
+
+    template_name = response[0]['name']
+
+    response = connect_api("configuration.export", {"options": {"templates": [template_id]}, "format": "yaml"})
 
     backup_id = get_next_backup_id()
     date_create = strftime("%d.%m.%Y")
@@ -163,8 +175,7 @@ def create_one_backup():
 
 
 def create_backups():
-    api_date = '{"jsonrpc": "2.0","method": "template.get","params": {"output": ["name", "groupid"]},"id": 1}'
-    resp_template_list = connect_api(api_date)
+    resp_template_list = connect_api("template.get", {"output": ["name", "groupid"]})
 
     template_number = 1
     list_length = len(resp_template_list)
@@ -179,8 +190,7 @@ def create_backups():
         template_id = item['templateid']
         template_name = item['name']
 
-        api_date = f'{{"jsonrpc": "2.0","method": "configuration.export","params": {{"options": {{"templates": ["{template_id}"]}},"format": "yaml"}},"id": 1}}'
-        response = connect_api(api_date)
+        response = connect_api("configuration.export", {"options": {"templates": [template_id]}, "format": "yaml"})
 
         print(f'{template_number}/{list_length}')
         template_number += 1
@@ -222,6 +232,9 @@ def list_backups():
 def delete_backup():
     list_backups()
 
+    if not os.path.exists("backups"):
+        return
+
     backup_id = input("Enter backup ID to delete: ")
 
     backup_to_delete = None
@@ -251,6 +264,9 @@ def delete_backup():
 
 def restore_backup():
     list_backups()
+
+    if not os.path.exists("backups"):
+        return
 
     backup_id = input("Enter backup ID to restore: ")
 
@@ -291,14 +307,31 @@ def restore_backup():
 def update_template(filename):
     print(f'Update: {filename}')
     data_file = get_file(filename)
-    api_date = f'{{"jsonrpc": "2.0","method": "configuration.import","params": {{"format": "json","rules": {{"templates": {{"createMissing": true,"updateExisting": true}},"items": {{"createMissing": true,"updateExisting": true,"deleteMissing": true}},"triggers": {{"createMissing": true,"updateExisting": true,"deleteMissing": true}},"valueMaps": {{"createMissing": true,"updateExisting": false}}}},"source": {data_file} }},"id": 1}}'
-    connect_api(api_date)
+
+    rules = {
+        "templates": {"createMissing": True, "updateExisting": True},
+        "templateDashboards": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
+        "templateLinkage": {"createMissing": True},
+        "items": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
+        "discoveryRules": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
+        "triggers": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
+        "graphs": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
+        "httptests": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
+        "valueMaps": {"createMissing": True, "updateExisting": True}
+    }
+
+    if zabbix_version == '6.0':
+        rules["groups"] = {"createMissing": True}
+    else:
+        rules["template_groups"] = {"createMissing": True, "updateExisting": True}
+
+    connect_api("configuration.import", {"format": "yaml", "rules": rules, "source": data_file})
 
 
 def download_templates():
     print(f'Downloading all templates for Zabbix')
 
-    repo_url = f'https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{zabbix_version}&format=zip'
+    repo_url = f'https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{zabbix_version}&format=zip&path=templates'
 
     name_zip_file = "zabbix.zip"
     try:
@@ -307,8 +340,16 @@ def download_templates():
         pass
 
     try:
-        response = requests.get(repo_url, stream=True, verify=verify_ssl, timeout=REQUEST_TIMEOUT)
-        response.raise_for_status()
+        for attempt in range(3):
+            response = requests.get(repo_url, stream=True, timeout=REQUEST_TIMEOUT)
+
+            if response.status_code == 429 and attempt < 2:
+                print('Too many requests to git.zabbix.com, next try in 30 seconds')
+                sleep(30)
+                continue
+
+            response.raise_for_status()
+            break
 
         with open(name_zip_file, 'wb') as f:
             for chunk in response.iter_content(chunk_size=8192):
@@ -335,7 +376,27 @@ def download_templates():
         print(f"Extraction Error: {e}")
 
 
+def check_templates():
+    if not os.path.exists('templates'):
+        download_templates()
+
+    if not os.path.exists('templates'):
+        logging.error('[TEMPLATE] Templates are not downloaded')
+        print('Templates are not downloaded, try again later')
+        return False
+
+    return True
+
+
 def update_all_template():
+    if not check_templates():
+        return
+
+    if not args.no_backup:
+        print('Creating backup of all templates before update')
+        create_backups()
+
+    errors = 0
     for root, dirs, files in os.walk('templates'):
         for file in files:
             if file.endswith('.yaml'):
@@ -343,16 +404,20 @@ def update_all_template():
                 try:
                     update_template(template_file)
                 except Exception as e:
+                    errors += 1
                     logging.error(f'[TEMPLATE] Error updating {template_file}: {e}')
                     print(f'Error updating {template_file}: {e}')
 
-    logging.info(f'[TEMPLATE] Updated all templates')
-    print('All templates updated')
+    logging.info(f'[TEMPLATE] Updated all templates, errors: {errors}')
+    print(f'All templates updated, errors: {errors}')
 
 
 def update_one_template():
-    template_name = input("Template Name: ")
-    full_template_name = f'name: \'{template_name}\''
+    if not check_templates():
+        return
+
+    template_name = input("Template Name: ").strip()
+    found = False
 
     for root, dirs, files in os.walk('templates'):
         for file in files:
@@ -361,14 +426,20 @@ def update_one_template():
                 try:
                     with open(file_path, 'r', encoding='utf-8') as file:
                         content = file.read()
-                        if full_template_name in content:
+
+                    for technical_name, visible_name in re.findall(r"^      template: (.+)\n      name: (.+)$", content, re.M):
+                        if template_name in (technical_name.strip("'"), visible_name.strip("'")):
+                            found = True
                             update_template(file_path)
+                            logging.info(f'[TEMPLATE] Updated template {template_name}')
+                            print(f'Updated template {template_name}')
+                            break
                 except Exception as e:
                     logging.error(f"Unexpected error: {e}")
                     print(f"Error file {file_path}: {e}")
 
-    logging.info(f'[TEMPLATE] Updated template {template_name}')
-    print(f'Updated template {template_name}')
+    if not found:
+        print(f"Template {template_name} not found in downloaded templates")
 
 
 def help_command():
@@ -404,17 +475,26 @@ def execute_command():
     command = input("Command: ").strip().lower()
     action = commands.get(command)
     if action:
-        action()
+        try:
+            action()
+        except Exception as e:
+            logging.error(f"Error command '{command}': {e}")
+            print(f"Error: {e}")
     else:
         print("Command not found. Type 'help' to see available commands.")
 
 
 if api_token and api_url:
-    download_templates()
     help_command()
 
     if args.update:
+        if not check_templates():
+            quit(1)
         update_all_template()
         quit()
     while True:
-        execute_command()
+        try:
+            execute_command()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            exit_script()
