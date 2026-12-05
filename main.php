@@ -54,7 +54,7 @@ $commandsList = [
 ];
 
 $scriptInfo = [
-	["Version", "1.0"],
+	["Version", "2.0.0"],
 	["Author", "Andrzej Pietryga"],
 	["Contact", "https://github.com/Udeus"],
 	["License", "GPL-3.0"],

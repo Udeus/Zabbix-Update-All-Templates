@@ -24,7 +24,7 @@ COMMANDS_LIST = [["help", "Show all commands"],
                  ["about", "About script"],
                  ["exit", "Close script"]]
 
-SCRIPT_INFO = [["Version", "1.0"], ["Author", "Andrzej Pietryga"], ["Contact", "https://github.com/Udeus"],
+SCRIPT_INFO = [["Version", "2.0.0"], ["Author", "Andrzej Pietryga"], ["Contact", "https://github.com/Udeus"],
                ["License", "GPL-3.0"], ["Repository", "https://github.com/Udeus/Zabbix-Update-All-Templates"]]
 
 parser = argparse.ArgumentParser(description="Zabbix Update all templates | More info: https://github.com/Udeus/Zabbix-Update-All-Templates")
