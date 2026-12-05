@@ -14,7 +14,9 @@ COMMANDS_LIST = [["help", "Show all commands"],
                  ["template list", "Show all templates and ID"],
                  ["template update", "Update one template"],
                  ["template update all", "Update all templates"],
-                 ["backup create", "Create backup of one template"],
+                 ["template update existing", "Update only templates that are in Zabbix"],
+                 ["template add missing", "Add only templates that are not in Zabbix"],
+                 ["backup create","Create backup of one template"],
                  ["backup create all", "Create backup of all templates"],
                  ["backup list", "Show list of all backups"],
                  ["backup restore", "Restore selected backup"],
@@ -31,7 +33,13 @@ parser.add_argument("--token", type=str, help="API token")
 parser.add_argument("--update", action="store_true", help="Update all templates")
 parser.add_argument("--no-verify", action="store_true", help="Turn off verify SSL")
 parser.add_argument("--no-backup", action="store_true", help="Skip backup before update all templates")
+update_mode = parser.add_mutually_exclusive_group()
+update_mode.add_argument("--only-existing", action="store_true", help="With --update, update only templates that are in Zabbix")
+update_mode.add_argument("--only-missing", action="store_true", help="With --update, add only templates that are not in Zabbix")
 args = parser.parse_args()
+
+if (args.only_existing or args.only_missing) and not args.update:
+    parser.error("--only-existing and --only-missing work only with --update")
 
 logging.basicConfig(filename='actions.log', format="[%(asctime)s]%(message)s", datefmt="%Y-%m-%d %H:%M", level=logging.INFO, encoding='utf-8')
 
@@ -388,28 +396,56 @@ def check_templates():
     return True
 
 
-def update_all_template():
+def get_template_names(filename):
+    content = get_file(filename)
+    return [name.strip("'") for name in re.findall(r"^      template: (.+)$", content, re.M)]
+
+
+def update_all_template(mode=None):
     if not check_templates():
         return
 
-    if not args.no_backup:
+    if mode != 'missing' and not args.no_backup:
         print('Creating backup of all templates before update')
         create_backups()
 
+    zabbix_templates = [item['host'] for item in connect_api("template.get", {"output": ["host"]})]
+
+    updated = 0
+    skipped = 0
     errors = 0
     for root, dirs, files in os.walk('templates'):
         for file in files:
             if file.endswith('.yaml'):
                 template_file = os.path.join(root, file)
                 try:
+                    template_names = get_template_names(template_file)
+                    if not template_names:
+                        continue
+
+                    if mode:
+                        template_exists = any(name in zabbix_templates for name in template_names)
+                        if (mode == 'missing' and template_exists) or (mode == 'existing' and not template_exists):
+                            skipped += 1
+                            continue
+
                     update_template(template_file)
+                    updated += 1
                 except Exception as e:
                     errors += 1
                     logging.error(f'[TEMPLATE] Error updating {template_file}: {e}')
                     print(f'Error updating {template_file}: {e}')
 
-    logging.info(f'[TEMPLATE] Updated all templates, errors: {errors}')
-    print(f'All templates updated, errors: {errors}')
+    logging.info(f'[TEMPLATE] Updated templates: {updated}, skipped: {skipped}, errors: {errors}')
+    print(f'Templates updated: {updated}, skipped: {skipped}, errors: {errors}')
+
+
+def update_existing_templates():
+    update_all_template('existing')
+
+
+def add_missing_templates():
+    update_all_template('missing')
 
 
 def update_one_template():
@@ -462,6 +498,8 @@ commands = {'help': help_command,
             'template list': get_templates,
             'template update': update_one_template,
             'template update all': update_all_template,
+            'template update existing': update_existing_templates,
+            'template add missing': add_missing_templates,
             'backup create': create_one_backup,
             'backup create all': create_backups,
             'backup list': list_backups,
@@ -490,7 +528,12 @@ if api_token and api_url:
     if args.update:
         if not check_templates():
             quit(1)
-        update_all_template()
+        if args.only_existing:
+            update_existing_templates()
+        elif args.only_missing:
+            add_missing_templates()
+        else:
+            update_all_template()
         quit()
     while True:
         try:

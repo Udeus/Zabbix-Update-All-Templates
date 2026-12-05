@@ -90,19 +90,21 @@ After start script shows list of commands. Type command and press Enter.
 
 Templates for your Zabbix version are downloaded at first `template update` or `template update all` and used until you close the script.
 
-| Command             | Description                                                     |
-|---------------------|-----------------------------------------------------------------|
-| help                | Show all commands                                               |
-| template list       | Show all templates in Zabbix with ID                            |
-| template update     | Update one template, script asks for template name              |
-| template update all | Update all templates (creates backup before update)             |
-| backup create       | Create backup of one template, script asks for template ID      |
-| backup create all   | Create backup of all templates                                  |
-| backup list         | Show list of all backups                                        |
-| backup restore      | Restore selected backup, script asks for backup ID              |
-| backup delete       | Delete selected backup, script asks for backup ID               |
-| about               | About script                                                    |
-| exit                | Close script                                                    |
+| Command                  | Description                                                                   |
+|--------------------------|-------------------------------------------------------------------------------|
+| help                     | Show all commands                                                             |
+| template list            | Show all templates in Zabbix with ID                                          |
+| template update          | Update one template, script asks for template name                            |
+| template update all      | Update all templates (creates backup before update)                           |
+| template update existing | Update only templates that are in Zabbix (creates backup before update)       |
+| template add missing     | Add only templates that are not in Zabbix, existing templates are not changed |
+| backup create            | Create backup of one template, script asks for template ID                    |
+| backup create all        | Create backup of all templates                                                |
+| backup list              | Show list of all backups                                                      |
+| backup restore           | Restore selected backup, script asks for backup ID                            |
+| backup delete            | Delete selected backup, script asks for backup ID                             |
+| about                    | About script                                                                  |
+| exit                     | Close script                                                                  |
 
 `template update` needs full template name, for example `Linux by Zabbix agent`. Template names can be checked with `template list`.
 
@@ -112,6 +114,12 @@ Update all templates without any questions and close script (url and token must 
 python main.py --update
 ```
 
+Update only templates that are in Zabbix or add only new templates:
+```
+python main.py --update --only-existing
+python main.py --update --only-missing
+```
+
 Example cron job (every Sunday at 3:00):
 ```
 0 3 * * 0 cd /opt/Zabbix-Update-All-Templates && /usr/bin/python3 main.py --update
@@ -119,20 +127,22 @@ Example cron job (every Sunday at 3:00):
 
 ### Options
 
-| Option         | Description                                                                                               |
-|----------------|-----------------------------------------------------------------------------------------------------------|
-| `--url`        | Zabbix url address                                                                                        |
-| `--token`      | Zabbix API token                                                                                          |
-| `--update`     | Update all templates and close script                                                                     |
-| `--no-backup`  | Don't create backup before update all templates                                                           |
-| `--no-verify`  | Turn off SSL certificate verification for Zabbix server (download from git.zabbix.com is always verified) |
-| `-h`, `--help` | Show help                                                                                                 |
+| Option            | Description                                                                                               |
+|-------------------|-----------------------------------------------------------------------------------------------------------|
+| `--url`           | Zabbix url address                                                                                        |
+| `--token`         | Zabbix API token                                                                                          |
+| `--update`        | Update all templates and close script                                                                     |
+| `--no-backup`     | Don't create backup before update all templates                                                           |
+| `--only-existing` | With `--update`, update only templates that are in Zabbix                                                 |
+| `--only-missing`  | With `--update`, add only templates that are not in Zabbix                                                |
+| `--no-verify`     | Turn off SSL certificate verification for Zabbix server (download from git.zabbix.com is always verified) |
+| `-h`, `--help`    | Show help                                                                                                 |
 
 
 ## Warning
 Update removes items, triggers, discovery rules, graphs, web scenarios and dashboards that are not in the official template. If you added your own elements to the official templates, they will be deleted. Better way is to create your own template and link it to the official one.
 
-`template update all` imports all official templates for your Zabbix version, also templates that you don't have in Zabbix yet.
+`template update all` imports all official templates for your Zabbix version, also templates that you don't have in Zabbix yet. If you want to update only templates that you already have, use `template update existing`. To add only new templates, use `template add missing`.
 
 Before `template update all` (and `--update`) script creates backup of all templates. To skip backup use `--no-backup`.
 
@@ -144,11 +154,11 @@ Backups are saved in `backups/` directory, every backup in separate folder `<ID>
 
 
 ## Files
-| File / directory | Description                                                   |
-|------------------|---------------------------------------------------------------|
-| `actions.log`    | Log of actions and errors                                     |
-| `backups/`       | Backups of templates                                          |
-| `templates/`     | Downloaded templates, removed after `exit`                    |
+| File / directory | Description                                |
+|------------------|--------------------------------------------|
+| `actions.log`    | Log of actions and errors                  |
+| `backups/`       | Backups of templates                       |
+| `templates/`     | Downloaded templates, removed after `exit` |
 
 All files are created in directory where you run the script.
 

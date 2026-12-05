@@ -42,6 +42,8 @@ $commandsList = [
 	"template list" => "Show all templates and ID",
 	"template update" => "Update one template",
 	"template update all" => "Update all templates",
+	"template update existing" => "Update only templates that are in Zabbix",
+	"template add missing" => "Add only templates that are not in Zabbix",
 	"backup create" => "Create backup of one template",
 	"backup create all" => "Create backup of all templates",
 	"backup list" => "Show list of all backups",
@@ -60,11 +62,23 @@ $scriptInfo = [
 ];
 
 // --- ARGUMENT PARSING ---
-$options = getopt("u:t:", ["url:", "token:", "update", "no-verify", "no-backup"]);
+$options = getopt("u:t:", ["url:", "token:", "update", "no-verify", "no-backup", "only-existing", "only-missing"]);
 
 $verifySsl = !isset($options['no-verify']);
 $updateAll = isset($options['update']);
 $noBackup = isset($options['no-backup']);
+$onlyExisting = isset($options['only-existing']);
+$onlyMissing = isset($options['only-missing']);
+
+if ($onlyExisting && $onlyMissing) {
+	echo "Use only one of --only-existing and --only-missing\n";
+	exit(1);
+}
+
+if (($onlyExisting || $onlyMissing) && !$updateAll) {
+	echo "--only-existing and --only-missing work only with --update\n";
+	exit(1);
+}
 $zabbixVersion = null;
 $terminalWidth = exec('tput cols') ?: 80;
 
@@ -631,7 +645,13 @@ function checkTemplates(): bool
 	return true;
 }
 
-function updateAllTemplate(): void
+function getTemplateNames(string $filename): array
+{
+	preg_match_all("/^      template: (.+?)\r?$/m", getFile($filename), $matches);
+	return array_map(static fn($name) => trim($name, "'"), $matches[1]);
+}
+
+function updateAllTemplate(?string $mode = null): void
 {
 	global $noBackup;
 
@@ -639,13 +659,17 @@ function updateAllTemplate(): void
 		return;
 	}
 
-	if (!$noBackup) {
+	if ($mode !== 'missing' && !$noBackup) {
 		echo "Creating backup of all templates before update\n";
 		createBackups();
 	}
 
+	$zabbixTemplates = array_column(connectApi('template.get', ['output' => ['host']]), 'host');
+
 	$dir = new RecursiveDirectoryIterator('templates');
 	$it = new RecursiveIteratorIterator($dir);
+	$updated = 0;
+	$skipped = 0;
 	$errors = 0;
 
 	foreach ($it as $file) {
@@ -654,7 +678,21 @@ function updateAllTemplate(): void
 		}
 
 		try {
+			$templateNames = getTemplateNames($file->getPathname());
+			if (!$templateNames) {
+				continue;
+			}
+
+			if ($mode) {
+				$templateExists = (bool)array_intersect($templateNames, $zabbixTemplates);
+				if (($mode === 'missing' && $templateExists) || ($mode === 'existing' && !$templateExists)) {
+					$skipped++;
+					continue;
+				}
+			}
+
 			updateTemplate($file->getPathname());
+			$updated++;
 		} catch (Exception $e) {
 			$errors++;
 			logAction("Error updating {$file->getPathname()}: " . $e->getMessage(), 'ERROR');
@@ -662,8 +700,18 @@ function updateAllTemplate(): void
 		}
 	}
 
-	logAction("Updated all templates, errors: {$errors}");
-	echo "All templates updated, errors: {$errors}\n";
+	logAction("Updated templates: {$updated}, skipped: {$skipped}, errors: {$errors}");
+	echo "Templates updated: {$updated}, skipped: {$skipped}, errors: {$errors}\n";
+}
+
+function updateExistingTemplates(): void
+{
+	updateAllTemplate('existing');
+}
+
+function addMissingTemplates(): void
+{
+	updateAllTemplate('missing');
 }
 
 function updateOneTemplate(): void
@@ -745,6 +793,8 @@ $commands = [
 	'template list' => 'getTemplates',
 	'template update' => 'updateOneTemplate',
 	'template update all' => 'updateAllTemplate',
+	'template update existing' => 'updateExistingTemplates',
+	'template add missing' => 'addMissingTemplates',
 	'backup create' => 'createOneBackup',
 	'backup create all' => 'createBackups',
 	'backup list' => 'listBackups',
@@ -788,7 +838,13 @@ if (!empty($api_url) && !empty($api_token)) {
 		if (!checkTemplates()) {
 			exit(1);
 		}
-		updateAllTemplate();
+		if ($onlyExisting) {
+			updateExistingTemplates();
+		} elseif ($onlyMissing) {
+			addMissingTemplates();
+		} else {
+			updateAllTemplate();
+		}
 		exit();
 	}
 
