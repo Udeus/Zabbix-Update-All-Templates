@@ -54,7 +54,7 @@ $commandsList = [
 ];
 
 $scriptInfo = [
-	["Version", "2.0.0"],
+	["Version", "2.0.1"],
 	["Author", "Andrzej Pietryga"],
 	["Contact", "https://github.com/Udeus"],
 	["License", "GPL-3.0"],
@@ -580,53 +580,101 @@ function updateTemplate($filename): void
 		$rules['groups'] = ['createMissing' => true];
 	} else {
 		$rules['template_groups'] = ['createMissing' => true, 'updateExisting' => true];
+		$rules['host_groups'] = ['createMissing' => true];
 	}
 
 	connectApi('configuration.import', ['format' => 'yaml', 'rules' => $rules, 'source' => $data_file]);
+}
+
+function templateSources(): array
+{
+	global $zabbixVersion;
+
+	return [
+		'git.zabbix.com' => "https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{$zabbixVersion}&format=zip&path=templates",
+		'github.com' => "https://codeload.github.com/zabbix/zabbix/zip/refs/heads/release/{$zabbixVersion}",
+	];
+}
+
+function downloadFile(string $url, string $sourceName, string $filename): void
+{
+	for ($attempt = 1; $attempt <= 3; $attempt++) {
+		if (@copy($url, $filename)) {
+			return;
+		}
+
+		$error = error_get_last()['message'] ?? 'Failed to download templates.';
+
+		if ($attempt === 3 || !str_contains($error, '429')) {
+			throw new RuntimeException($error);
+		}
+
+		echo "Too many requests to {$sourceName}, next try in 30 seconds
+";
+		sleep(30);
+	}
+}
+
+function extractTemplates(string $filename): void
+{
+	// git.zabbix.com archive has templates/ in root, GitHub archive has <repo>-<branch>/templates/
+	$zip = new ZipArchive;
+	if ($zip->open($filename) !== TRUE) {
+		throw new RuntimeException('Failed to open zip file.');
+	}
+
+	$members = [];
+	for ($i = 0; $i < $zip->numFiles; $i++) {
+		$name = $zip->getNameIndex($i);
+		if (in_array('templates', array_slice(explode('/', $name), 0, 2), true)) {
+			$members[] = $name;
+		}
+	}
+
+	if (!$members) {
+		$zip->close();
+		throw new RuntimeException('No templates in downloaded archive.');
+	}
+
+	$zip->extractTo('tmp/', $members);
+	$zip->close();
+
+	$parts = explode('/', $members[0]);
+	$templatesDir = 'tmp/' . implode('/', array_slice($parts, 0, array_search('templates', $parts, true) + 1));
+	rename($templatesDir, 'templates');
 }
 
 function downloadTemplates(): void
 {
 	global $zabbixVersion;
 
-	echo "Downloading all templates for Zabbix...\n";
+	echo "Downloading all templates for Zabbix {$zabbixVersion}
+";
 
-	$repoUrl = "https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{$zabbixVersion}&format=zip&path=templates";
 	$nameZipFile = "zabbix.zip";
+	exec("rm -rf templates");
 
-	if (is_dir('templates')) {
-		exec("rm -rf templates");
-	}
-
-	try {
-		for ($attempt = 1; $attempt <= 3; $attempt++) {
-			if (@copy($repoUrl, $nameZipFile)) {
-				break;
-			}
-
-			if ($attempt === 3) {
-				throw new RuntimeException(error_get_last()['message'] ?? 'Failed to download templates.');
-			}
-
-			echo "Download failed, next try in 30 seconds\n";
-			sleep(30);
-		}
-
-		$zip = new ZipArchive;
-		if ($zip->open($nameZipFile) === TRUE) {
-			$zip->extractTo('tmp/');
-			$zip->close();
-
-			rename("tmp/templates", "templates");
+	foreach (templateSources() as $sourceName => $url) {
+		try {
+			echo "Downloading from {$sourceName}...
+";
+			downloadFile($url, $sourceName, $nameZipFile);
+			extractTemplates($nameZipFile);
+			logAction("Templates downloaded from {$sourceName}");
+			echo "Templates downloaded successfully
+";
+			return;
+		} catch (Exception $e) {
+			logAction("Error downloading templates from {$sourceName}: " . $e->getMessage(), 'ERROR');
+			echo "Download from {$sourceName} failed: " . $e->getMessage() . "
+";
+			exec("rm -rf templates");
+		} finally {
 			exec("rm -rf tmp");
-			unlink($nameZipFile);
-			echo "Templates downloaded successfully\n";
-		} else {
-			throw new RuntimeException('Failed to open zip file.');
+			if (file_exists($nameZipFile)) {
+				unlink($nameZipFile);
+			}
 		}
-	} catch (Exception $e) {
-		logAction("Error downloading templates: " . $e->getMessage(), 'ERROR');
-		echo "Error downloading templates: " . $e->getMessage() . "\n";
 	}
 }
 

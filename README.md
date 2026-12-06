@@ -7,14 +7,14 @@
 
 Script for updating official Zabbix templates using Zabbix API.
 
-Script checks the version of your Zabbix server, downloads official templates for this version from [git.zabbix.com](https://git.zabbix.com/projects/ZBX/repos/zabbix/browse/templates) and imports them into Zabbix. You can update one template or all templates at once. Before update you can create backup of templates and restore it later.
+Script checks the version of your Zabbix server, downloads official templates for this version from [git.zabbix.com](https://git.zabbix.com/projects/ZBX/repos/zabbix/browse/templates) (or from [GitHub mirror](https://github.com/zabbix/zabbix) if git.zabbix.com is unreachable) and imports them into Zabbix. You can update one template or all templates at once. Before update you can create backup of templates and restore it later.
 
 
 ## Requirements
 - Python 3.10 or newer + pip
 - Zabbix server 6.x, 7.x or 8.0
-- Zabbix API token (user with Super admin role is recommended, script creates missing template groups during import)
-- Access to `git.zabbix.com` from the computer where you run the script
+- Zabbix API token (user with Super admin role is recommended, script creates missing template groups and host groups, e.g. `Applications`, during import)
+- Access to `git.zabbix.com` or `github.com` from the computer where you run the script (GitHub mirror has only supported versions: 6.0, 7.0, 7.4, 8.0)
 
 
 ## Installation
@@ -135,7 +135,7 @@ Example cron job (every Sunday at 3:00):
 | `--no-backup`     | Don't create backup before update all templates                                                           |
 | `--only-existing` | With `--update`, update only templates that are in Zabbix                                                 |
 | `--only-missing`  | With `--update`, add only templates that are not in Zabbix                                                |
-| `--no-verify`     | Turn off SSL certificate verification for Zabbix server (download from git.zabbix.com is always verified) |
+| `--no-verify`     | Turn off SSL certificate verification for Zabbix server (download of templates is always verified)        |
 | `-h`, `--help`    | Show help                                                                                                 |
 
 

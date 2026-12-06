@@ -24,7 +24,7 @@ COMMANDS_LIST = [["help", "Show all commands"],
                  ["about", "About script"],
                  ["exit", "Close script"]]
 
-SCRIPT_INFO = [["Version", "2.0.0"], ["Author", "Andrzej Pietryga"], ["Contact", "https://github.com/Udeus"],
+SCRIPT_INFO = [["Version", "2.0.1"], ["Author", "Andrzej Pietryga"], ["Contact", "https://github.com/Udeus"],
                ["License", "GPL-3.0"], ["Repository", "https://github.com/Udeus/Zabbix-Update-All-Templates"]]
 
 parser = argparse.ArgumentParser(description="Zabbix Update all templates | More info: https://github.com/Udeus/Zabbix-Update-All-Templates")
@@ -332,56 +332,71 @@ def update_template(filename):
         rules["groups"] = {"createMissing": True}
     else:
         rules["template_groups"] = {"createMissing": True, "updateExisting": True}
+        rules["host_groups"] = {"createMissing": True}
 
     connect_api("configuration.import", {"format": "yaml", "rules": rules, "source": data_file})
 
 
-def download_templates():
-    print(f'Downloading all templates for Zabbix')
+def template_sources():
+    branch = f"release/{zabbix_version}"
+    return [
+        ("git.zabbix.com", f"https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2F{branch.replace('/', '%2F')}&format=zip&path=templates"),
+        ("github.com", f"https://codeload.github.com/zabbix/zabbix/zip/refs/heads/{branch}"),
+    ]
 
-    repo_url = f'https://git.zabbix.com/rest/api/latest/projects/ZBX/repos/zabbix/archive?at=refs%2Fheads%2Frelease%2F{zabbix_version}&format=zip&path=templates'
+
+def download_file(url, source_name, filename):
+    for attempt in range(3):
+        response = requests.get(url, stream=True, timeout=REQUEST_TIMEOUT)
+
+        if response.status_code == 429 and attempt < 2:
+            print(f'Too many requests to {source_name}, next try in 30 seconds')
+            sleep(30)
+            continue
+
+        response.raise_for_status()
+        break
+
+    with open(filename, 'wb') as f:
+        for chunk in response.iter_content(chunk_size=8192):
+            f.write(chunk)
+
+
+def extract_templates(filename):
+    # git.zabbix.com archive has templates/ in root, GitHub archive has <repo>-<branch>/templates/
+    with ZipFile(filename, 'r') as zip_ref:
+        members = [name for name in zip_ref.namelist() if 'templates' in name.split('/')[:2]]
+        if not members:
+            raise RuntimeError("no templates in downloaded archive")
+        zip_ref.extractall("tmp/", members)
+
+    parts = members[0].split('/')
+    templates_dir = os.path.join("tmp", *parts[:parts.index('templates') + 1])
+    shutil.move(templates_dir, "templates")
+
+
+def download_templates():
+    print(f'Downloading all templates for Zabbix {zabbix_version}')
 
     name_zip_file = "zabbix.zip"
-    try:
-        shutil.rmtree("templates")
-    except:
-        pass
+    shutil.rmtree("templates", ignore_errors=True)
 
-    try:
-        for attempt in range(3):
-            response = requests.get(repo_url, stream=True, timeout=REQUEST_TIMEOUT)
-
-            if response.status_code == 429 and attempt < 2:
-                print('Too many requests to git.zabbix.com, next try in 30 seconds')
-                sleep(30)
-                continue
-
-            response.raise_for_status()
-            break
-
-        with open(name_zip_file, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
-
-    except requests.exceptions.SSLError as e:
-        logging.error(f"SSL Error downloading templates: {e}")
-        print(f"SSL Error: {e}")
-        return
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Error downloading templates: {e}")
-        print(f"Download Error: {e}")
-        return
-
-    try:
-        with ZipFile(name_zip_file, 'r') as zip_ref:
-            zip_ref.extractall("tmp/")
-        os.remove(name_zip_file)
-        shutil.move("tmp/templates", "templates")
-        shutil.rmtree("tmp")
-        print("Templates downloaded successfully")
-    except Exception as e:
-        logging.error(f"Error extracting templates: {e}")
-        print(f"Extraction Error: {e}")
+    for source_name, url in template_sources():
+        try:
+            print(f'Downloading from {source_name}...')
+            download_file(url, source_name, name_zip_file)
+            extract_templates(name_zip_file)
+            logging.info(f'[TEMPLATE] Templates downloaded from {source_name}')
+            print("Templates downloaded successfully")
+            return
+        except Exception as e:
+            logging.error(f"Error downloading templates from {source_name}: {e}")
+            print(f"Download from {source_name} failed: {e}")
+            shutil.rmtree("templates", ignore_errors=True)
+        finally:
+            shutil.rmtree("tmp", ignore_errors=True)
+            if os.path.exists(name_zip_file):
+                os.remove(name_zip_file)
 
 
 def check_templates():
